@@ -46,6 +46,15 @@ local FONT = {
 	BODY = Enum.Font.GothamMedium,
 }
 
+local CONFIG_DEFAULT_SINGLE_LINE_MAX_LENGTH = 300
+local CONFIG_DEFAULT_MULTILINE_MAX_LENGTH = 2200
+local CONFIG_PASTE_DETECTION_THRESHOLD = 3
+local CONFIG_MAX_POLLING_ATTEMPTS = 90
+local CONFIG_SCROLL_OFFSET_FOR_ERROR = 70
+local CONFIG_POLL_INTERVAL_INITIAL = 2
+local CONFIG_POLL_INTERVAL_MAX = 6
+local CONFIG_POLL_BACKOFF_STEP_SIZE = 20
+
 local function trackConnection(connection)
 	table.insert(module.state.connections, connection)
 	return connection
@@ -121,6 +130,14 @@ local function copyMap(t)
 		out[k] = v
 	end
 	return out
+end
+
+local function isPasteDetected(currentText, previousText, pasteIntent)
+	return pasteIntent or (#currentText - #previousText > CONFIG_PASTE_DETECTION_THRESHOLD and #previousText > 0)
+end
+
+local function calculateErrorScrollPosition(errorAbsoluteY, scrollAbsoluteY)
+	return math.max(errorAbsoluteY - scrollAbsoluteY - CONFIG_SCROLL_OFFSET_FOR_ERROR, 0)
 end
 
 local UI = {}
@@ -628,12 +645,12 @@ local function buildQuestion(parent, q, order)
 			TextYAlignment = multiline and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
 		}, boxWrap)
 		bindAntiPaste(box)
-		local maxLen = q.maxLength or (multiline and 2200 or 300)
+		local maxLen = q.maxLength or (multiline and CONFIG_DEFAULT_MULTILINE_MAX_LENGTH or CONFIG_DEFAULT_SINGLE_LINE_MAX_LENGTH)
 		local counter = UI.label(card, { text = "0/" .. tostring(maxLen), textSize = 11, color = THEME.MUTED, alignX = Enum.TextXAlignment.Right, size = UDim2.new(1, 0, 0, 14), layoutOrder = 11 })
 		local prior = ""
 		trackConnection(box:GetPropertyChangedSignal("Text"):Connect(function()
 			local t = box.Text
-			if module.state.pasteIntent or (#t - #prior > 1 and #prior > 0) then
+			if isPasteDetected(t, prior, module.state.pasteIntent) then
 				box.Text = prior
 				box.CursorPosition = #prior + 1
 				module.state.pasteIntent = false
@@ -797,9 +814,10 @@ local function pollSubmission(submissionId)
 	module.state.isPolling = true
 	module.ShowLoading("AI is grading your response...")
 	local attempts = 0
-	while module.state.isPolling and attempts < 120 do
+	while module.state.isPolling and attempts < CONFIG_MAX_POLLING_ATTEMPTS do
 		attempts += 1
-		task.wait(3)
+		local waitTime = math.min(CONFIG_POLL_INTERVAL_INITIAL + math.floor(attempts / CONFIG_POLL_BACKOFF_STEP_SIZE), CONFIG_POLL_INTERVAL_MAX)
+		task.wait(waitTime)
 		local res = safeInvoke("AppCenterPoll", submissionId)
 		if res and res.success and res.submission then
 			if res.submission.status == "completed" then
@@ -954,13 +972,14 @@ function module.ShowAppForm(appData)
 				return
 			end
 			if input.UserInputType == Enum.UserInputType.Keyboard then
-				local ctrl = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
-				local shift = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
-				if (ctrl and input.KeyCode == Enum.KeyCode.V) or (shift and input.KeyCode == Enum.KeyCode.Insert) then
-					module.state.pasteIntent = true
-				end
+			local ctrl = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
+			local cmd = UserInputService:IsKeyDown(Enum.KeyCode.LeftMeta) or UserInputService:IsKeyDown(Enum.KeyCode.RightMeta)
+			local shift = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+			if ((ctrl or cmd) and input.KeyCode == Enum.KeyCode.V) or (shift and input.KeyCode == Enum.KeyCode.Insert) then
+				module.state.pasteIntent = true
 			end
-		end))
+		end
+	end))
 	end
 
 	task.spawn(function()
@@ -986,7 +1005,11 @@ function module.ShowAppForm(appData)
 		if not valid then
 			UI.toast("Please complete required fields and fix invalid values.", true)
 			if firstInvalidY then
-				scroll.CanvasPosition = Vector2.new(0, math.max(firstInvalidY - scroll.AbsolutePosition.Y - 70, 0))
+				local targetY = calculateErrorScrollPosition(firstInvalidY, scroll.AbsolutePosition.Y)
+				local maxY = math.max(scroll.CanvasSize.Y.Offset - scroll.AbsoluteSize.Y, 0)
+				if maxY > 0 then
+					scroll.CanvasPosition = Vector2.new(0, math.clamp(targetY, 0, maxY))
+				end
 			end
 			return
 		end
